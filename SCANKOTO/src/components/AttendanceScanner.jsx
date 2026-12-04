@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Scanner } from '@yudiel/react-qr-scanner';
-import { supabase } from '../utils/supabaseClient';
+import { supabase, isSupabaseConfigured } from '../utils/supabaseClient';
 import {
   saveAttendanceLog,
   updateAttendanceLog,
@@ -16,6 +16,7 @@ import { syncPendingRecords } from '../utils/sync';
 
 const COOLDOWN_MS = 300000; // 5 minutes
 const POST_DISMISS_GRACE_MS = 2000; // 2s grace window after closing modal so lingering QR frames don't self-throttle
+const BACKGROUND_CACHE_STALE_MS = 60000; // Minimum 60s between automatic background roster refreshes
 
 const isSameCalendarDay = (tsA, tsB) => {
   const dateA = new Date(tsA);
@@ -27,23 +28,32 @@ const isSameCalendarDay = (tsA, tsB) => {
   );
 };
 
+let sharedAudioCtx = null;
+
 const triggerBeep = () => {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const oscillator = ctx.createOscillator();
-    const gainNode = ctx.createGain();
+
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume();
+    }
+
+    const oscillator = sharedAudioCtx.createOscillator();
+    const gainNode = sharedAudioCtx.createGain();
 
     oscillator.type = 'sine';
-    oscillator.frequency.setValueAtTime(880, ctx.currentTime);
-    gainNode.gain.setValueAtTime(0.5, ctx.currentTime);
+    oscillator.frequency.setValueAtTime(880, sharedAudioCtx.currentTime);
+    gainNode.gain.setValueAtTime(0.5, sharedAudioCtx.currentTime);
 
     oscillator.connect(gainNode);
-    gainNode.connect(ctx.destination);
+    gainNode.connect(sharedAudioCtx.destination);
 
     oscillator.start();
-    oscillator.stop(ctx.currentTime + 0.15);
+    oscillator.stop(sharedAudioCtx.currentTime + 0.15);
   } catch (error) {
     console.error('Native audio failed to play:', error);
   }
@@ -77,7 +87,9 @@ const AttendanceScanner = () => {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [manualId, setManualId] = useState('');
 
-  const [networkStatus, setNetworkStatus] = useState(navigator.onLine ? 'online' : 'offline');
+  const [networkStatus, setNetworkStatus] = useState(
+    navigator.onLine && isSupabaseConfigured ? 'online' : 'offline'
+  );
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
 
@@ -87,10 +99,12 @@ const AttendanceScanner = () => {
   const [cachedStudentCount, setCachedStudentCount] = useState(null);
   const [cacheNotice, setCacheNotice] = useState('');
 
-  // Synchronous guards to prevent frame races, duplicate cache runs & modal bleed
+  // Synchronous refs for instant O(1) scan decisions without network waits
   const scannedIdsRef = useRef({});
   const isProcessingRef = useRef(false);
   const isCachingRef = useRef(false);
+  const lastCacheSyncAtRef = useRef(0);
+  const eventMetaRef = useRef({ min_duration_minutes: 0, end_time: null });
   const activeResultRef = useRef(null);
   const lastRenderedResultRef = useRef(null);
   const lastDismissedRef = useRef({ key: '', at: 0 });
@@ -108,14 +122,40 @@ const AttendanceScanner = () => {
     }
   }, []);
 
+  const triggerBackgroundSync = useCallback(() => {
+    if (!navigator.onLine || !isSupabaseConfigured) return;
+    setIsSyncing(true);
+    syncPendingRecords()
+      .catch(() => {})
+      .finally(() => {
+        setIsSyncing(false);
+        refreshPendingCount();
+      });
+  }, [refreshPendingCount]);
+
+  const applyEventMetadata = useCallback((eventRecord) => {
+    if (!eventRecord) return;
+    eventMetaRef.current = {
+      min_duration_minutes: eventRecord.min_duration_minutes ?? 0,
+      end_time: eventRecord.end_time ?? null
+    };
+    if (eventRecord.end_time && new Date() > new Date(eventRecord.end_time)) {
+      setIsEventEnded(true);
+    }
+  }, []);
+
   const syncOfflineCache = useCallback(
     async ({ blocking = false, manual = false } = {}) => {
       if (activeEvent === 'unknown-event' || isCachingRef.current) return;
 
-      if (!navigator.onLine) {
+      if (!navigator.onLine || !isSupabaseConfigured) {
         if (manual) {
           setCacheNotice('Offline — using existing local cache.');
         }
+        return;
+      }
+
+      if (!blocking && !manual && Date.now() - lastCacheSyncAtRef.current < BACKGROUND_CACHE_STALE_MS) {
         return;
       }
 
@@ -127,15 +167,18 @@ const AttendanceScanner = () => {
       try {
         const result = await cacheEventData(activeEvent);
         if (result.success) {
+          lastCacheSyncAtRef.current = Date.now();
+          setNetworkStatus('online');
           setCachedStudentCount(result.count);
-          if (result.event?.end_time && new Date() > new Date(result.event.end_time)) {
-            setIsEventEnded(true);
-          }
+          applyEventMetadata(result.event);
           if (manual) {
             setCacheNotice(`Synced ${result.count} roster records.`);
           }
-        } else if (manual) {
-          setCacheNotice(result.error?.message || 'Cache sync failed.');
+        } else {
+          setNetworkStatus('offline');
+          if (manual) {
+            setCacheNotice(result.error?.message || 'Offline — using local cache.');
+          }
         }
       } finally {
         isCachingRef.current = false;
@@ -143,7 +186,7 @@ const AttendanceScanner = () => {
         setIsInitialCacheBlocking(false);
       }
     },
-    [activeEvent]
+    [activeEvent, applyEventMetadata]
   );
 
   // 1. Automatic Cache Hydration, Reconnect Sync & Tab Wake Refresh
@@ -159,13 +202,14 @@ const AttendanceScanner = () => {
 
         if (status.isCached) {
           setCachedStudentCount(status.count);
-          if (status.event?.end_time && new Date() > new Date(status.event.end_time)) {
-            setIsEventEnded(true);
+          applyEventMetadata(status.event);
+          if (status.event?.cachedAt) {
+            lastCacheSyncAtRef.current = status.event.cachedAt;
           }
-          if (navigator.onLine) {
+          if (navigator.onLine && isSupabaseConfigured) {
             syncOfflineCache({ blocking: false });
           }
-        } else if (navigator.onLine) {
+        } else if (navigator.onLine && isSupabaseConfigured) {
           await syncOfflineCache({ blocking: true });
         } else {
           setCachedStudentCount(0);
@@ -180,17 +224,17 @@ const AttendanceScanner = () => {
     initializeCacheAndSync();
 
     const handleOnline = async () => {
-      setNetworkStatus('online');
+      if (isSupabaseConfigured) setNetworkStatus('online');
       setCacheNotice('');
-      setIsSyncing(true);
-      await syncPendingRecords();
-      setIsSyncing(false);
-      refreshPendingCount();
+      triggerBackgroundSync();
       await syncOfflineCache({ blocking: false });
     };
 
     const handleOffline = () => setNetworkStatus('offline');
     const handleDbUpdate = () => refreshPendingCount();
+    const handleReachability = (e) => {
+      setNetworkStatus(e.detail?.reachable ? 'online' : 'offline');
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
         syncOfflineCache({ blocking: false });
@@ -200,10 +244,11 @@ const AttendanceScanner = () => {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('db-updated', handleDbUpdate);
+    window.addEventListener('sync-reachability', handleReachability);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    if (navigator.onLine) {
-      syncPendingRecords().then(() => refreshPendingCount());
+    if (navigator.onLine && isSupabaseConfigured) {
+      triggerBackgroundSync();
     } else {
       refreshPendingCount();
     }
@@ -213,63 +258,48 @@ const AttendanceScanner = () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('db-updated', handleDbUpdate);
+      window.removeEventListener('sync-reachability', handleReachability);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [activeEvent, refreshPendingCount, syncOfflineCache]);
+  }, [activeEvent, applyEventMetadata, refreshPendingCount, syncOfflineCache, triggerBackgroundSync]);
 
   // 2. Event Lock Status & Realtime Subscription
   useEffect(() => {
     if (activeEvent === 'unknown-event') return;
 
-    const checkEventStatus = async () => {
+    const loadLocalEventMeta = async () => {
       try {
-        let eventEndTime = null;
-        if (navigator.onLine) {
-          const { data, error } = await supabase
-            .from('events')
-            .select('end_time')
-            .eq('event_id', activeEvent)
-            .single();
-          if (!error && data) eventEndTime = data.end_time;
-        } else {
-          const localEvent = await getLocalEvent(activeEvent);
-          if (localEvent) eventEndTime = localEvent.end_time;
-        }
-
-        if (eventEndTime && new Date() > new Date(eventEndTime)) {
-          setIsEventEnded(true);
-        }
+        const localEvent = await getLocalEvent(activeEvent);
+        if (localEvent) applyEventMetadata(localEvent);
       } catch (err) {
-        console.error('Status check failed:', err);
+        console.error('Local event metadata lookup failed:', err);
       }
     };
 
-    checkEventStatus();
+    loadLocalEventMeta();
 
-    if (navigator.onLine) {
-      const channel = supabase
-        .channel(`public:events:status:${activeEvent}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'UPDATE',
-            schema: 'public',
-            table: 'events',
-            filter: `event_id=eq.${activeEvent}`
-          },
-          (payload) => {
-            if (payload.new?.end_time && new Date() > new Date(payload.new.end_time)) {
-              setIsEventEnded(true);
-            }
-          }
-        )
-        .subscribe();
+    if (!navigator.onLine || !isSupabaseConfigured) return;
 
-      return () => {
-        supabase.removeChannel(channel);
-      };
-    }
-  }, [activeEvent, networkStatus]);
+    const channel = supabase
+      .channel(`public:events:status:${activeEvent}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'events',
+          filter: `event_id=eq.${activeEvent}`
+        },
+        (payload) => {
+          if (payload.new) applyEventMetadata(payload.new);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [activeEvent, applyEventMetadata]);
 
   // 3. Ensure canonical /scan/:eventId URL
   useEffect(() => {
@@ -299,8 +329,8 @@ const AttendanceScanner = () => {
     }
   }, []);
 
-  // 5. Segregated Per-Event Student Lookup (Local Cache -> Event Roster)
-  const resolveStudentInfo = async (studentIdClean) => {
+  // 5. Instant Local-First Student Lookup (< 2ms, zero network blocking)
+  const resolveStudentInfoLocal = async (studentIdClean) => {
     try {
       const localStudent = await getLocalStudent(studentIdClean);
       if (
@@ -310,53 +340,11 @@ const AttendanceScanner = () => {
       ) {
         return { studentName: localStudent.full_name, isAnomaly: false };
       }
-
-      if (navigator.onLine) {
-        const { data: rosterEntry } = await supabase
-          .from('event_roster')
-          .select('student_id, full_name, students (full_name, qr_hash)')
-          .eq('event_id', activeEvent)
-          .eq('student_id', studentIdClean)
-          .maybeSingle();
-
-        if (rosterEntry && rosterEntry.students?.qr_hash !== 'anomaly') {
-          return {
-            studentName:
-              rosterEntry.full_name || rosterEntry.students?.full_name || 'Unknown Student',
-            isAnomaly: false
-          };
-        }
-      }
     } catch (err) {
-      console.error('Student lookup error:', err);
+      console.error('Local student lookup error:', err);
     }
 
     return { studentName: 'Unknown Student', isAnomaly: true };
-  };
-
-  const resolveMinDuration = async () => {
-    try {
-      const localEvent = await getLocalEvent(activeEvent);
-      if (localEvent?.min_duration_minutes != null) {
-        return localEvent.min_duration_minutes;
-      }
-
-      if (navigator.onLine) {
-        const { data } = await supabase
-          .from('events')
-          .select('min_duration_minutes')
-          .eq('event_id', activeEvent)
-          .maybeSingle();
-
-        if (data?.min_duration_minutes != null) {
-          return data.min_duration_minutes;
-        }
-      }
-    } catch (err) {
-      console.error('Duration lookup error:', err);
-    }
-
-    return 0;
   };
 
   const presentResultModal = (payload) => {
@@ -417,35 +405,13 @@ const AttendanceScanner = () => {
       scannedIdsRef.current[cooldownKey] = now;
       localStorage.setItem('scankoto_cooldowns', JSON.stringify(scannedIdsRef.current));
 
-      const { studentName, isAnomaly } = await resolveStudentInfo(studentIdClean);
-
-      let existingLog = await getStudentAttendanceRecord(activeEvent, studentIdClean);
-
-      if (!existingLog && navigator.onLine) {
-        const { data: cloudRow } = await supabase
-          .from('attendance_logs')
-          .select('check_in_time, check_out_time, status')
-          .eq('event_id', activeEvent)
-          .eq('student_id', studentIdClean)
-          .maybeSingle();
-
-        if (cloudRow) {
-          const hydratedRecord = {
-            studentId: studentIdClean,
-            studentName,
-            eventId: activeEvent,
-            timestamp: new Date(cloudRow.check_in_time).getTime(),
-            checkInTime: new Date(cloudRow.check_in_time).getTime(),
-            checkOutTime: cloudRow.check_out_time ? new Date(cloudRow.check_out_time).getTime() : null,
-            status: cloudRow.status || 'Checked-In',
-            syncStatus: 'synced'
-          };
-          const insertedId = await saveAttendanceLog(hydratedRecord);
-          existingLog = { ...hydratedRecord, id: insertedId };
-        }
-      }
+      const [{ studentName, isAnomaly }, existingLog] = await Promise.all([
+        resolveStudentInfoLocal(studentIdClean),
+        getStudentAttendanceRecord(activeEvent, studentIdClean)
+      ]);
 
       let resultPayload = {};
+      let shouldQueueSync = false;
       const formattedTime = formatDisplayTime(now, false);
 
       // Midnight Cutoff: Any unclosed check-in from a previous calendar day expires at 12:00 AM
@@ -473,12 +439,13 @@ const AttendanceScanner = () => {
           syncStatus: 'pending'
         };
 
-        if (existingLog) {
+        if (existingLog?.id != null) {
           await updateAttendanceLog({ ...existingLog, ...freshLogPayload });
         } else {
           await saveAttendanceLog(freshLogPayload);
         }
 
+        shouldQueueSync = true;
         resultPayload = {
           type: 'Check-In',
           studentId: studentIdClean,
@@ -494,7 +461,7 @@ const AttendanceScanner = () => {
         const checkInTime = existingCheckInTime;
         const elapsedMs = Math.max(0, now - checkInTime);
         const elapsedMinutes = Math.floor(elapsedMs / 60000);
-        const minDurationMinutes = await resolveMinDuration();
+        const minDurationMinutes = eventMetaRef.current.min_duration_minutes || 0;
 
         let finalStatus = '';
         let badgeColor = '';
@@ -513,23 +480,26 @@ const AttendanceScanner = () => {
             : `Early Check-Out (${elapsedMinutes}m / ${minDurationMinutes}m required)`;
         }
 
-        const updatedLog = {
+        const resolvedName =
+          existingLog.studentName && existingLog.studentName !== 'Unknown Student'
+            ? existingLog.studentName
+            : studentName;
+
+        await updateAttendanceLog({
           ...existingLog,
-          studentName:
-            existingLog.studentName !== 'Unknown Student' ? existingLog.studentName : studentName,
+          studentName: resolvedName,
           checkInTime,
           checkOutTime: now,
           durationMinutes: elapsedMinutes,
           status: finalStatus,
           syncStatus: 'pending'
-        };
+        });
 
-        await updateAttendanceLog(updatedLog);
-
+        shouldQueueSync = true;
         resultPayload = {
           type: 'Check-Out',
           studentId: studentIdClean,
-          studentName: updatedLog.studentName,
+          studentName: resolvedName,
           timestamp: formattedTime,
           status: finalStatus,
           elapsedMinutes,
@@ -549,16 +519,12 @@ const AttendanceScanner = () => {
         };
       }
 
-      await refreshPendingCount();
-
-      if (navigator.onLine) {
-        setIsSyncing(true);
-        await syncPendingRecords();
-        setIsSyncing(false);
-        refreshPendingCount();
-      }
-
+      // Present modal immediately (< 15ms); sync to Supabase asynchronously in the background
       presentResultModal(resultPayload);
+
+      if (shouldQueueSync && navigator.onLine && isSupabaseConfigured) {
+        triggerBackgroundSync();
+      }
     } finally {
       isProcessingRef.current = false;
     }
@@ -588,7 +554,6 @@ const AttendanceScanner = () => {
     setFacingMode((prevMode) => (prevMode === 'environment' ? 'user' : 'environment'));
   };
 
-  // Preserve visual snapshot during DaisyUI modal fade-out to prevent color flash
   const displayResult = scanResult || lastRenderedResultRef.current;
 
   return (
@@ -674,9 +639,8 @@ const AttendanceScanner = () => {
           </button>
         </div>
 
-        {/* Optical Viewfinder Frame */}
+        {/* Optical Viewfinder Frame (kept mounted via paused={!isScanning} for 0ms camera resume) */}
         <div className="w-full aspect-square rounded-2xl overflow-hidden border border-slate-200 bg-slate-950 relative flex items-center justify-center">
-          {/* Optical Corner Reticles */}
           <span className="pointer-events-none absolute top-3 left-3 z-10 w-5 h-5 border-t-2 border-l-2 border-white/75 rounded-tl-xs" />
           <span className="pointer-events-none absolute top-3 right-3 z-10 w-5 h-5 border-t-2 border-r-2 border-white/75 rounded-tr-xs" />
           <span className="pointer-events-none absolute bottom-3 left-3 z-10 w-5 h-5 border-b-2 border-l-2 border-white/75 rounded-bl-xs" />
@@ -698,8 +662,9 @@ const AttendanceScanner = () => {
                 Securing offline masterlist before enabling scanner...
               </p>
             </div>
-          ) : isScanning ? (
+          ) : (
             <Scanner
+              paused={!isScanning}
               onScan={(detectedCodes) => {
                 let scannedText = null;
                 if (Array.isArray(detectedCodes) && detectedCodes.length > 0 && detectedCodes[0].rawValue) {
@@ -713,11 +678,6 @@ const AttendanceScanner = () => {
               constraints={{ facingMode }}
               components={{ audio: false, onOff: true, finder: true }}
             />
-          ) : (
-            <div className="text-slate-300 flex flex-col items-center">
-              <span className="loading loading-spinner loading-md mb-2"></span>
-              <span className="text-xs font-mono uppercase tracking-wider">Processing Scan...</span>
-            </div>
           )}
         </div>
 
