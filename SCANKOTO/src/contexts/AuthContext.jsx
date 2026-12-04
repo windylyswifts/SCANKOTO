@@ -1,9 +1,23 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { supabase } from '../utils/supabaseClient';
+import { supabase, isSupabaseConfigured, missingEnvVars } from '../utils/supabaseClient';
 
 const AuthContext = createContext({});
 
 export const useAuth = () => useContext(AuthContext);
+
+const withTimeout = (promise, ms = 5000) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Auth request timed out')), ms))
+  ]);
+
+const assertConfigured = () => {
+  if (!isSupabaseConfigured) {
+    throw new Error(
+      `Missing environment variable(s): ${missingEnvVars.join(', ')}. Check Vercel Env Vars & redeploy.`
+    );
+  }
+};
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
@@ -13,7 +27,7 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
 
   const evaluateMfaStatus = useCallback(async (currentUser) => {
-    if (!currentUser) {
+    if (!currentUser || !isSupabaseConfigured) {
       setAal(null);
       setTotpFactorId(null);
       setMfaStatus('unauthenticated');
@@ -22,10 +36,13 @@ export const AuthProvider = ({ children }) => {
 
     try {
       const [{ data: aalData, error: aalError }, { data: factorsData, error: factorsError }] =
-        await Promise.all([
-          supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
-          supabase.auth.mfa.listFactors()
-        ]);
+        await withTimeout(
+          Promise.all([
+            supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+            supabase.auth.mfa.listFactors()
+          ]),
+          5000
+        );
 
       if (aalError) throw aalError;
       if (factorsError) throw factorsError;
@@ -58,6 +75,11 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+
     let isMounted = true;
 
     const initializeAuth = async () => {
@@ -65,7 +87,7 @@ export const AuthProvider = ({ children }) => {
         const {
           data: { session },
           error
-        } = await supabase.auth.getSession();
+        } = await withTimeout(supabase.auth.getSession(), 5000);
 
         if (error) console.error('[AuthContext] Session retrieval error:', error);
 
@@ -111,6 +133,7 @@ export const AuthProvider = ({ children }) => {
   }, [evaluateMfaStatus]);
 
   const login = async (email, password) => {
+    assertConfigured();
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
 
@@ -120,6 +143,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const register = async (email, password) => {
+    assertConfigured();
     const { data, error } = await supabase.auth.signUp({
       email,
       password,
@@ -130,12 +154,10 @@ export const AuthProvider = ({ children }) => {
 
     if (error) throw error;
 
-    // Supabase returns an empty identities array if the email is already registered (when Confirm Email is enabled)
     if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
       throw new Error('An account with this email already exists. Please sign in instead.');
     }
 
-    // Case A: Email confirmation is enabled -> session is null until user clicks confirmation link
     if (!data?.session) {
       return {
         requiresEmailConfirmation: true,
@@ -143,7 +165,6 @@ export const AuthProvider = ({ children }) => {
       };
     }
 
-    // Case B: Auto-confirm is enabled -> session starts at aal1 and immediately enters TOTP enrollment
     const createdUser = data.user ?? null;
     setUser(createdUser);
     const mfaResult = await evaluateMfaStatus(createdUser);
@@ -155,6 +176,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const startTotpEnrollment = async () => {
+    assertConfigured();
     const { data: existingFactors } = await supabase.auth.mfa.listFactors();
     const unverifiedTotp = (existingFactors?.all || []).filter(
       (f) => f.factor_type === 'totp' && f.status !== 'verified'
@@ -180,6 +202,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const verifyTotpCode = async (factorId, code) => {
+    assertConfigured();
     const sanitizedCode = code.replace(/\s+/g, '');
     const targetFactorId = factorId || totpFactorId;
 
@@ -202,7 +225,9 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = async () => {
-    await supabase.auth.signOut();
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut();
+    }
     setUser(null);
     setAal(null);
     setTotpFactorId(null);

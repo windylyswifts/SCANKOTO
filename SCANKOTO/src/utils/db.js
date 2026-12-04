@@ -1,20 +1,36 @@
-import { supabase } from './supabaseClient';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
 
 const DB_NAME = 'ScankotoDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'attendanceLogs';
 
+let dbPromise = null;
+
 export const initDB = () => {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
+      const tx = event.target.transaction;
 
+      let store;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+        store = db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+      } else {
+        store = tx.objectStore(STORE_NAME);
+      }
+
+      if (!store.indexNames.contains('studentId')) {
         store.createIndex('studentId', 'studentId', { unique: false });
+      }
+      if (!store.indexNames.contains('syncStatus')) {
         store.createIndex('syncStatus', 'syncStatus', { unique: false });
+      }
+      if (!store.indexNames.contains('eventId')) {
+        store.createIndex('eventId', 'eventId', { unique: false });
       }
 
       if (!db.objectStoreNames.contains('events')) {
@@ -26,9 +42,29 @@ export const initDB = () => {
       }
     };
 
-    request.onsuccess = (event) => resolve(event.target.result);
-    request.onerror = (event) => reject(event.target.error);
+    request.onsuccess = (event) => {
+      const db = event.target.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+
+    request.onerror = (event) => {
+      dbPromise = null;
+      reject(event.target.error);
+    };
   });
+
+  return dbPromise;
+};
+
+const emitDbUpdated = () => {
+  window.dispatchEvent(new Event('db-updated'));
 };
 
 export const saveAttendanceLog = async (logData) => {
@@ -44,7 +80,7 @@ export const saveAttendanceLog = async (logData) => {
     });
 
     request.onsuccess = () => {
-      window.dispatchEvent(new Event('db-updated'));
+      emitDbUpdated();
       resolve(request.result);
     };
     request.onerror = (event) => reject(event.target.error);
@@ -63,7 +99,7 @@ export const updateAttendanceLog = async (logData) => {
     });
 
     request.onsuccess = () => {
-      window.dispatchEvent(new Event('db-updated'));
+      emitDbUpdated();
       resolve(request.result);
     };
     request.onerror = (event) => reject(event.target.error);
@@ -75,12 +111,9 @@ export const getPendingLogs = async () => {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_NAME], 'readonly');
     const store = transaction.objectStore(STORE_NAME);
-    const request = store.getAll();
+    const request = store.index('syncStatus').getAll('pending');
 
-    request.onsuccess = () => {
-      const pending = (request.result || []).filter((log) => log.syncStatus === 'pending');
-      resolve(pending);
-    };
+    request.onsuccess = () => resolve(request.result || []);
     request.onerror = (event) => reject(event.target.error);
   });
 };
@@ -92,7 +125,10 @@ export const deleteLog = async (id) => {
     const store = transaction.objectStore(STORE_NAME);
     const request = store.delete(id);
 
-    request.onsuccess = () => resolve(true);
+    request.onsuccess = () => {
+      emitDbUpdated();
+      resolve(true);
+    };
     request.onerror = (event) => reject(event.target.error);
   });
 };
@@ -114,32 +150,37 @@ export const updateLocalLogSyncStatus = async (id, newStatus) => {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_NAME], 'readwrite');
     const store = transaction.objectStore(STORE_NAME);
-
     const getRequest = store.get(id);
 
     getRequest.onsuccess = () => {
       const record = getRequest.result;
-      if (record) {
-        record.syncStatus = newStatus;
-        const putRequest = store.put(record);
-
-        putRequest.onsuccess = () => {
-          window.dispatchEvent(new Event('db-updated'));
-          resolve(true);
-        };
-        putRequest.onerror = (e) => reject(e.target.error);
-      } else {
+      if (!record) {
         resolve(false);
+        return;
       }
+
+      record.syncStatus = newStatus;
+      record.updatedAt = Date.now();
+      const putRequest = store.put(record);
+
+      putRequest.onsuccess = () => {
+        emitDbUpdated();
+        resolve(true);
+      };
+      putRequest.onerror = (e) => reject(e.target.error);
     };
     getRequest.onerror = (e) => reject(e.target.error);
   });
 };
 
 export const cacheEventData = async (eventId) => {
+  if (!isSupabaseConfigured) {
+    return { success: false, error: new Error('Supabase is not configured.') };
+  }
+
   try {
-    const [{ data: eventData, error: eventError }, { data: rosterRows, error: rosterError }] =
-      await Promise.all([
+    const fetchWithTimeout = Promise.race([
+      Promise.all([
         supabase.from('events').select('*').eq('event_id', eventId).single(),
         supabase
           .from('event_roster')
@@ -147,7 +188,12 @@ export const cacheEventData = async (eventId) => {
             'student_id, full_name, course, year_level, students (student_id, full_name, course, year_level, email, qr_hash)'
           )
           .eq('event_id', eventId)
-      ]);
+      ]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 5000))
+    ]);
+
+    const [{ data: eventData, error: eventError }, { data: rosterRows, error: rosterError }] =
+      await fetchWithTimeout;
 
     if (eventError) throw eventError;
     if (rosterError) throw rosterError;
@@ -169,13 +215,14 @@ export const cacheEventData = async (eventId) => {
         });
       }
     });
-    const cleanStudents = Array.from(validStudentMap.values());
 
+    const cleanStudents = Array.from(validStudentMap.values());
+    const cachedEventRecord = { ...eventData, cachedAt: Date.now() };
     const db = await initDB();
 
     await new Promise((resolve, reject) => {
       const tx = db.transaction(['events', 'students'], 'readwrite');
-      tx.objectStore('events').put(eventData);
+      tx.objectStore('events').put(cachedEventRecord);
 
       const studentStore = tx.objectStore('students');
       studentStore.clear();
@@ -185,7 +232,7 @@ export const cacheEventData = async (eventId) => {
       tx.onerror = () => reject(tx.error);
     });
 
-    return { success: true, count: cleanStudents.length, event: eventData };
+    return { success: true, count: cleanStudents.length, event: cachedEventRecord };
   } catch (error) {
     return { success: false, error };
   }
@@ -238,14 +285,29 @@ export const getLocalStudent = async (studentId) => {
 };
 
 export const getStudentAttendanceRecord = async (eventId, studentId) => {
-  const logs = await getAllLogs();
-  const matches = logs.filter((log) => log.eventId === eventId && log.studentId === studentId);
-  if (matches.length === 0) return undefined;
+  const db = await initDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const index = tx.objectStore(STORE_NAME).index('studentId');
+    const request = index.getAll(studentId);
 
-  return matches.sort((a, b) => {
-    if (Boolean(b.checkOutTime) !== Boolean(a.checkOutTime)) {
-      return b.checkOutTime ? 1 : -1;
-    }
-    return (b.updatedAt || b.savedAt || 0) - (a.updatedAt || a.savedAt || 0);
-  })[0];
+    request.onsuccess = () => {
+      const matches = (request.result || []).filter((log) => log.eventId === eventId);
+      if (matches.length === 0) {
+        resolve(undefined);
+        return;
+      }
+
+      matches.sort((a, b) => {
+        if (Boolean(b.checkOutTime) !== Boolean(a.checkOutTime)) {
+          return b.checkOutTime ? 1 : -1;
+        }
+        return (b.updatedAt || b.savedAt || 0) - (a.updatedAt || a.savedAt || 0);
+      });
+
+      resolve(matches[0]);
+    };
+
+    request.onerror = () => reject(request.error);
+  });
 };
