@@ -1,5 +1,14 @@
 # SCANKOTO — Offline-First PWA for Automated Event Attendance Tracking
 
+![Status](https://img.shields.io/badge/status-active%20development-yellow)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Version](https://img.shields.io/badge/version-1.0.0--rc-lightgrey)
+
+> **Development Note:** While core modules (`FR-01` to `FR-05`) are implemented and tested for CSC 106, post-usability refinements (such as `HLD v2.0 Finding F6`) are still ongoing.
+
+
+# SCANKOTO — Offline-First PWA for Automated Event Attendance Tracking
+
 ## 1. Overview
 SCANKOTO is an offline-first Progressive Web Application (PWA) designed to solve manual encoding bottlenecks, long check-in queues, and unreliable campus Wi-Fi/cellular connectivity during large student events at Caraga State University (CSU). Built for CSU student organization officers (such as CSU-ISS and LCO executives) and student attendees, the system enables sub-second optical QR code scanning of Student ID badges (`CSU-XXXXXX`), enforces a 5-minute anti-passback throttle, queues attendance records locally in IndexedDB while offline, and automatically synchronizes and reconciles multi-device timestamps with a cloud relational database upon reconnection.
 
@@ -112,3 +121,9 @@ scankoto-pwa/
 
 ## 10. Final version
 Final commit ID: `<75bc813b3322522668a1752b326868d001eaee6f>`   Date: `November 25, 2026`
+
+
+## 11. License
+This project is licensed under the **MIT License** — see the [LICENSE](./LICENSE) file for full details.
+
+Copyright (c) 2026 **The Triad Initiative** (Isiah W. Aliñab, Dorothy Mae I. Dumas, and Jelaiza S. Arevalo)
