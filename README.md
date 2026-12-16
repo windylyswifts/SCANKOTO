@@ -108,12 +108,6 @@ scankoto-pwa/
 |-- README.md
 ```
 
-## 8. Team
-**Team Name:** The Triad Initiative (`CSC 106 · BSIS 3`, Caraga State University)
-- **Isiah W. Aliñab** — Project Leader, Software Release Lead & Full-Stack/Sync Architect (`AttendanceSyncReconciler`, `LocalQueueRepository`, Database Schema & Deployment)
-- **Dorothy Mae I. Dumas** — UI/UX Lead & Client App Developer (`ScannerView`, `ManualLookupDrawer`, `ScannerController`, `IndexedDBStore`)
-- **Jelaiza S. Arevalo** — Domain & QA Lead (`ThrottleValidator`, `DurationRuleEngine`, `ReportExportService`, Test Plan & Traceability)
-
 ## 9. Known limitations
 - **Unified Manual Lookup & Queue Diagnostics Drawer (`HLD v2.0 Finding F6`):** `ManualLookupDrawer` currently houses both fallback manual ID entry and the offline pending-sync diagnostic list in one UI drawer; splitting them into separate views was intentionally deferred for post-usability iteration.
 - **No Peer-to-Peer Offline Mesh Sync:** Offline devices cannot reconcile Check-In/Check-Out pairs directly with each other over Bluetooth/LAN without internet; reconciliation occurs deterministically via `AttendanceSyncReconciler` once at least one device reconnects to the server.
